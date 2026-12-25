@@ -35,7 +35,7 @@ DEFAULT_CFG = {
     "proxy": "",
     "outdir": "",
     "gitee_token": "",
-    "gitee_repo": "xujingrong/tv-live-config",
+    "gitee_repo": "xujingrong/tv-live",
     "gitee_tag": "live",
     "gitee_auto": True,
 }
@@ -474,6 +474,8 @@ class Engine:
         cfg = self.cfg
         token = (cfg.get("gitee_token") or "").strip()
         repo = (cfg.get("gitee_repo") or "").strip()
+        if repo == "xujingrong/tv-live-config":
+            repo = "xujingrong/tv-live"
         tag = (cfg.get("gitee_tag") or "live").strip() or "live"
         if not token or not repo:
             self.emit("log", "⏭ 跳过 Gitee 发布(未配置 token 或仓库)")

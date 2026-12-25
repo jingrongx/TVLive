@@ -21,11 +21,11 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * 应用自更新内核：检查 GitHub Releases 最新版本 → 后台下载 → 宿主提示安装。
+ * 应用自更新内核：检查 Gitee / GitHub Releases 最新版本 → 后台下载 → 宿主提示安装。
  *
- * 线路策略：国内优先代理镜像（ghfast.top / mirror.ghproxy.com / github.moeyy.xyz），
- * 每条线路独立超时逐个回退，最后 GitHub 直连兜底；区域检测失败按国内处理。
- * 版本号从 releases/latest 的跳转地址/页面内容解析（releases/tag/vX.Y.Z），
+ * 线路策略：国内优先 Gitee Release 直链（xujingrong/tv-live，自动跳过配置用的 live tag），
+ * 其次 GitHub 代理镜像（ghfast.top / mirror.ghproxy.com / github.moeyy.xyz），最后 GitHub 直连兜底；
+ * 区域检测失败按国内处理。GitHub 侧版本号从 releases/latest 的跳转地址/页面内容解析，
  * 不依赖 api.github.com（国内不可达且镜像支持不一）。
  */
 public class AppUpdater {
@@ -33,6 +33,9 @@ public class AppUpdater {
     private static final String TAG = "AppUpdate";
     private static final String REPO = "jingrongx/TVLive";
     private static final String RELEASE_LATEST = "https://github.com/" + REPO + "/releases/latest";
+    private static final String GITEE_REPO = "xujingrong/tv-live";
+    private static final String GITEE_RELEASES_API = "https://gitee.com/api/v5/repos/" + GITEE_REPO + "/releases?per_page=10";
+    private static final String GITEE_RELEASE_LATEST = "https://gitee.com/" + GITEE_REPO + "/releases/latest";
 
     /** 下载进度回调（下载线程回调） */
     public interface Progress {
@@ -60,13 +63,17 @@ public class AppUpdater {
         }
     }
 
-    /** 拉取最新版本号（如 1.0.79）；所有线路都失败返回 null */
+    /** 拉取最新版本号（如 1.0.91）；所有线路都失败返回 null */
     public static String fetchLatestVersion() {
         boolean china = isChinaNetwork();
+        if (china) {
+            String giteeVer = fetchLatestVersionFromGitee();
+            if (giteeVer != null) return giteeVer;
+        }
         for (String w : orderedWrappers(china)) {
             HttpURLConnection conn = null;
             try {
-                conn = open(w + RELEASE_LATEST, 8000);
+                conn = open(w + RELEASE_LATEST, 4500, 6000);
                 int code = conn.getResponseCode();
                 if (code != 200) {
                     LogUtil.w(TAG, "check via " + name(w) + ": HTTP " + code);
@@ -84,6 +91,54 @@ public class AppUpdater {
             } finally {
                 if (conn != null) conn.disconnect();
             }
+        }
+        if (!china) {
+            return fetchLatestVersionFromGitee();
+        }
+        return null;
+    }
+
+    /** 从 Gitee Releases 获取最新 App 版本号（自动跳过仅存配置文件的 live tag） */
+    private static String fetchLatestVersionFromGitee() {
+        HttpURLConnection conn = null;
+        try {
+            conn = open(GITEE_RELEASES_API, 4500, 6000);
+            int code = conn.getResponseCode();
+            if (code == 200) {
+                String body = readBody(conn, 256 * 1024);
+                Matcher m = Pattern.compile("\"tag_name\"\\s*:\\s*\"v([0-9]+(?:\\.[0-9]+)*)\"").matcher(body);
+                String best = null;
+                while (m.find()) {
+                    String ver = m.group(1);
+                    if (best == null || isNewer(ver, best)) best = ver;
+                }
+                if (best != null) {
+                    LogUtil.i(TAG, "latest version " + best + " via Gitee API");
+                    return best;
+                }
+            } else {
+                LogUtil.w(TAG, "check via Gitee API: HTTP " + code);
+            }
+        } catch (Exception e) {
+            LogUtil.w(TAG, "check via Gitee API failed: " + e);
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+        try {
+            conn = open(GITEE_RELEASE_LATEST, 4500, 6000);
+            int code = conn.getResponseCode();
+            if (code == 200) {
+                String tag = extractTag(urlOf(conn));
+                if (tag == null) tag = extractTag(readBody(conn, 256 * 1024));
+                if (tag != null) {
+                    LogUtil.i(TAG, "latest version " + tag + " via Gitee直连");
+                    return tag;
+                }
+            }
+        } catch (Exception e) {
+            LogUtil.w(TAG, "check via Gitee直连 failed: " + e);
+        } finally {
+            if (conn != null) conn.disconnect();
         }
         return null;
     }
@@ -111,6 +166,9 @@ public class AppUpdater {
         String asset = "https://github.com/" + REPO
                 + "/releases/download/v" + version
                 + "/newslive-v" + version + ".apk";
+        String giteeAsset = "https://gitee.com/" + GITEE_REPO
+                + "/releases/download/v" + version
+                + "/newslive-v" + version + ".apk";
         File dir = new File(app.getExternalFilesDir(null), "update");
         if (!dir.exists()) dir.mkdirs();
         // 每次下载前清空旧安装包
@@ -120,14 +178,27 @@ public class AppUpdater {
         File dst = new File(dir, "newslive-v" + version + ".apk");
 
         boolean china = isChinaNetwork();
-        for (String w : orderedWrappers(china)) {
+        String[] wrappers = orderedWrappers(china);
+        java.util.List<String[]> candidates = new java.util.ArrayList<>();
+        if (china) {
+            candidates.add(new String[]{"Gitee直连", giteeAsset});
+        }
+        for (String w : wrappers) {
+            candidates.add(new String[]{name(w), w + asset});
+        }
+        if (!china) {
+            candidates.add(new String[]{"Gitee直连", giteeAsset});
+        }
+        for (String[] item : candidates) {
+            String lineName = item[0];
+            String url = item[1];
             HttpURLConnection conn = null;
             try {
-                LogUtil.i(TAG, "download v" + version + " via " + name(w));
-                conn = open(w + asset, 10000);
+                LogUtil.i(TAG, "download v" + version + " via " + lineName);
+                conn = open(url, 10000);
                 int code = conn.getResponseCode();
                 if (code != 200) {
-                    LogUtil.w(TAG, "download via " + name(w) + ": HTTP " + code);
+                    LogUtil.w(TAG, "download via " + lineName + ": HTTP " + code);
                     continue;
                 }
                 long total = conn.getContentLength();
@@ -151,7 +222,7 @@ public class AppUpdater {
                 fos.close();
                 in.close();
                 if (done < 1024 * 1024 || !isZip(tmp)) {
-                    LogUtil.w(TAG, "download via " + name(w) + ": invalid payload (" + done + "B)");
+                    LogUtil.w(TAG, "download via " + lineName + ": invalid payload (" + done + "B)");
                     tmp.delete();
                     continue;
                 }
@@ -163,7 +234,7 @@ public class AppUpdater {
                 LogUtil.i(TAG, "downloaded v" + version + " -> " + dst + " (" + done / 1024 / 1024 + "MB)");
                 return dst;
             } catch (Exception e) {
-                LogUtil.w(TAG, "download via " + name(w) + " failed: " + e);
+                LogUtil.w(TAG, "download via " + lineName + " failed: " + e);
                 tmp.delete();
             } finally {
                 if (conn != null) conn.disconnect();
@@ -203,9 +274,13 @@ public class AppUpdater {
     }
 
     private static HttpURLConnection open(String url, int timeoutMs) throws IOException {
+        return open(url, timeoutMs, Math.max(timeoutMs, 30000));
+    }
+
+    private static HttpURLConnection open(String url, int connectTimeoutMs, int readTimeoutMs) throws IOException {
         HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
-        conn.setConnectTimeout(timeoutMs);
-        conn.setReadTimeout(Math.max(timeoutMs, 30000));
+        conn.setConnectTimeout(connectTimeoutMs);
+        conn.setReadTimeout(readTimeoutMs);
         conn.setInstanceFollowRedirects(true);
         conn.setRequestProperty("User-Agent",
                 "Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36 NewsLive-Updater");

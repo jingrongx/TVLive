@@ -110,9 +110,10 @@ public class MainActivity extends AppCompatActivity {
     private static final String KEY_BACKGROUND_PLAY = "background_play"; // 切后台/息屏时继续播放（默认关闭=自动暂停）
     private static final int HTTP_PORT = 8765;
     
-    private static final String DEFAULT_REMOTE_URL = "https://gitee.com/xujingrong/tv-live-config/releases/download/live/tv_live_config.json";
-    /** 旧版 gitee raw 地址（raw 下载受限），loadSavedConfig 时自动迁移到 release 直链 */
+    private static final String DEFAULT_REMOTE_URL = "https://gitee.com/xujingrong/tv-live/releases/download/live/tv_live_config.json";
+    /** 旧版 gitee 仓库地址（raw 受限 / 仓库路径已从 tv-live-config 更名为 tv-live），loadSavedConfig 时自动迁移 */
     private static final String LEGACY_REMOTE_URL = "https://gitee.com/xujingrong/tv-live-config/raw/master/tv-live-source.json";
+    private static final String LEGACY_RELEASE_REMOTE_URL = "https://gitee.com/xujingrong/tv-live-config/releases/download/live/tv_live_config.json";
     private static final String DEFAULT_WEB_SOURCE_URL = "https://m-live.cctvnews.cctv.com/live/landscape.html?liveRoomNumber=16265686808730585228";
     
     // [名称, URL, 启用标记] "1"=启用 "0"=停用，启动时加载到 webSiteNames/webSiteUrls/webSiteEnabled
@@ -179,17 +180,16 @@ public class MainActivity extends AppCompatActivity {
     /** 起播前预缓存分钟数，0=关闭（直接播，退回原来的短缓冲行为） */
     private int cachePreloadMin = 60;
     private static final String KEY_WEB_VIDEO_QUALITY_CAP = "web_video_quality_cap";
-    /** 网页DRM流清晰度上限（td<ud<md<hd），空=不限制。低配盒子软解高清吃力时压档保流畅 */
+    /** 网页DRM流清晰度上限（md<hd<ud<td），空=不限制。低配盒子软解高清吃力时压档保流畅 */
     private String webVideoQualityCap = "";
-    /** 清晰度档位表：数值小=更流畅。未收录的档位不参与改写 */
-    private static final java.util.Map<String, Integer> VARIANT_TIER = new java.util.HashMap<>();
-    static {
-        VARIANT_TIER.put("td", 0);
-        VARIANT_TIER.put("ud", 1);
-        VARIANT_TIER.put("sd", 1);
-        VARIANT_TIER.put("md", 2);
-        VARIANT_TIER.put("hd", 3);
-    }
+    /** 是否为低内存/低性能设备（1GB RAM 盒子等），运行时探测并启用针对性降载 */
+    private boolean lowEndDevice = false;
+    /** 当前网页会话是否处于冷启动宽限期（此期间免受卡顿/无响应误杀重启） */
+    private long webColdStartUntilMs = 0;
+    /** 当前 WebView 是否支持原生 DOCUMENT_START_SCRIPT（不支持时由 HTML 头部注入兜底） */
+    private boolean docStartScriptSupported = false;
+    /** 是否为 Chrome < 70 旧版 WebView（启用 MSE 负 DTS 保护补丁） */
+    private boolean legacyWebViewKernel = false;
     /** 滚动录制时长（分钟），行车记录仪式：录满覆盖最旧。0=仅按预缓存时长 */
     private int relayRecordMin = 360;
     private volatile HlsRelay activeRelay;
@@ -400,6 +400,7 @@ public class MainActivity extends AppCompatActivity {
     private Runnable webVideoStallRunnable;
     private double lastWebVideoTime = -1;
     private int webVideoStallCount = 0;
+    private int webBufferStallSec = 0;
     private static final int WEB_STALL_THRESHOLD = 20; // 停滞20秒判定卡顿
     private static final int WEB_STALL_CHECK_INTERVAL = 5000; // 每5秒检查一次
     private static final int STALL_REFRESH_COOLDOWN_MS = 30000; // 刷新冷却30秒，避免连续刷新
@@ -498,6 +499,8 @@ public class MainActivity extends AppCompatActivity {
         super.onCreate(savedInstanceState);
         // 初始化日志落盘（自动保存+轮转清理）
         LogUtil.init(this);
+        lowEndDevice = WebPlayOptimizer.isLowEndDevice(this);
+        LogUtil.i("NewsLive", "Device profile: lowEndDevice=" + lowEndDevice + " sdk=" + Build.VERSION.SDK_INT);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         hideSystemUI();
         setContentView(R.layout.activity_main);
@@ -647,9 +650,15 @@ public class MainActivity extends AppCompatActivity {
                 (v, l, t, r, b, ol, ot, or2, ob) -> scheduleBannerAutoFit());
         }
         startHttpServer();
-        // 应用自更新：启动1分钟后自动检查一次（避免与起播抢带宽），之后每6小时
+        // 应用自更新：启动1分钟后自动检查一次（避免与起播抢带宽；若正在加载网页则延后），之后每6小时
         // 定时静默检测；发现新版自动后台下载，完成弹「立即安装」一键弹窗
-        handler.postDelayed(() -> runUpdateFlowAsync(false), 60_000);
+        handler.postDelayed(() -> {
+            if (isWebViewLoading) {
+                handler.postDelayed(() -> runUpdateFlowAsync(false), 25_000);
+            } else {
+                runUpdateFlowAsync(false);
+            }
+        }, 60_000);
         schedulePeriodicUpdateCheck();
         // 实时速度显示:每 5 秒刷新频道信息栏(速度+稳定性分)
         Runnable speedTicker = new Runnable() {
@@ -1259,7 +1268,10 @@ public class MainActivity extends AppCompatActivity {
         // 并检查播放状态：只有视频真正在播放，地址才确定有效
         String js = "(function() {" +
             "try {" +
-            "  var video = document.querySelector('video');" +
+            "  function findVideo(doc){try{var v=doc.querySelector('video');if(v)return v;}catch(e){}" +
+            "    try{var fs=doc.querySelectorAll('iframe');for(var i=0;i<fs.length;i++){var d=fs[i].contentDocument;if(d){v=findVideo(d);if(v)return v;}}}catch(e){}" +
+            "    return null;}" +
+            "  var video = findVideo(document);" +
             "  if (video) {" +
             "    var src = video.currentSrc || video.src || '';" +
             "    if (video.querySelector('source')) {" +
@@ -1319,9 +1331,8 @@ public class MainActivity extends AppCompatActivity {
                     "    if (video.querySelector('source')) {" +
                     "      src = video.querySelector('source').src || src;" +
                     "    }" +
-                    "    if (src && src.indexOf('blob:') === -1) {" +
-                    "    if (finalSrc && window.AndroidVideoBridge) {" +
-                    "      window.AndroidVideoBridge.onVideoPlaying(finalSrc);" +
+                    "    if (src && src.indexOf('blob:') === -1 && window.AndroidVideoBridge) {" +
+                    "      window.AndroidVideoBridge.onVideoPlaying(src);" +
                     "    }" +
                     "    video.removeEventListener('playing', onPlay, true);" +
                     "    video.removeEventListener('play', onPlay, true);" +
@@ -1352,6 +1363,34 @@ public class MainActivity extends AppCompatActivity {
                 handler.postDelayed(pendingSwitchTimeoutRunnable, 8000);
             }
         });
+    }
+
+    /** 检查WebView是否仍处于前端网页播放状态，避免切入ExoPlayer后再执行JS引发旧内核崩溃 */
+    private boolean isWebViewActiveForJs() {
+        return useWebMode && webView != null && webView.getVisibility() != View.GONE
+                && (playerContainer == null || playerContainer.getVisibility() != View.VISIBLE);
+    }
+
+    /** 切入ExoPlayer时安全释放并卸载WebView，防止后台Worker/MediaCodec抢占或旧内核渲染线程崩溃 */
+    private void pauseWebViewForExoPlayer() {
+        isWebVideoFullscreenRequested = false;
+        fullscreenRetryCount = 0;
+        stopWebVideoStallDetector();
+        cancelWebRefreshFallback();
+        cancelWebViewTimeoutTimer();
+        if (webHarvestPauseRunnable != null) {
+            handler.removeCallbacks(webHarvestPauseRunnable);
+            webHarvestPauseRunnable = null;
+        }
+        if (webView != null) {
+            try {
+                webView.stopLoading();
+                webView.loadUrl("about:blank");
+                webView.onPause();
+                webView.pauseTimers();
+                webView.setVisibility(View.GONE);
+            } catch (Exception ignore) { }
+        }
     }
 
     private void switchToPlayerMode(String videoUrl) {
@@ -1423,13 +1462,7 @@ public class MainActivity extends AppCompatActivity {
             // 不动了"后把已让位的页面再刷回来，与播放器互相抢占（检测器启动早于接管时漏停）
             stopWebVideoStallDetector();
             cancelWebRefreshFallback();
-            // 暂停WebView的所有活动和播放
-            if (webView != null) {
-                webView.onPause();
-                webView.pauseTimers();
-                webView.loadUrl("about:blank");
-                webView.setVisibility(View.GONE);
-            }
+            pauseWebViewForExoPlayer();
             playerContainer.setVisibility(View.VISIBLE);
 
             if (player == null) {
@@ -1459,8 +1492,8 @@ public class MainActivity extends AppCompatActivity {
 
     private void loadSavedConfig() {
         remoteConfigUrl = prefs.getString(KEY_REMOTE_URL, DEFAULT_REMOTE_URL);
-        // 旧版 gitee raw 地址下载受限，静默迁移到 release 直链
-        if (LEGACY_REMOTE_URL.equals(remoteConfigUrl)) {
+        // 旧版 gitee raw 或已更名的 tv-live-config 地址，静默迁移到新仓库 tv-live 直链
+        if (LEGACY_REMOTE_URL.equals(remoteConfigUrl) || LEGACY_RELEASE_REMOTE_URL.equals(remoteConfigUrl)) {
             remoteConfigUrl = DEFAULT_REMOTE_URL;
             prefs.edit().putString(KEY_REMOTE_URL, remoteConfigUrl).apply();
         }
@@ -1483,7 +1516,12 @@ public class MainActivity extends AppCompatActivity {
         isOrientationLocked = prefs.getBoolean(KEY_LOCK_ORIENTATION, false);
         backgroundPlay = prefs.getBoolean(KEY_BACKGROUND_PLAY, false);
         currentSiteIndex = prefs.getInt(KEY_CURRENT_SITE_INDEX, 0);
-        webVideoQualityCap = prefs.getString(KEY_WEB_VIDEO_QUALITY_CAP, "");
+        if (prefs.contains(KEY_WEB_VIDEO_QUALITY_CAP)) {
+            webVideoQualityCap = prefs.getString(KEY_WEB_VIDEO_QUALITY_CAP, "");
+        } else {
+            // 低配设备默认启用标清/流畅档上限（md: 600kbps 360p），避免一开播拉 720p 软解卡顿
+            webVideoQualityCap = lowEndDevice ? "md" : "";
+        }
 
         loadWebSites();
 
@@ -2813,7 +2851,7 @@ public class MainActivity extends AppCompatActivity {
             webView.resumeTimers();
         }
         loadWebSource();
-        updateSourceInfo();
+        updateWebChannelLabel();
         Toast.makeText(this, "切换到: " + webSiteNames.get(currentSiteIndex), Toast.LENGTH_SHORT).show();
     }
 
@@ -2851,7 +2889,7 @@ public class MainActivity extends AppCompatActivity {
             webView.resumeTimers();
         }
         loadWebSource();
-        updateSourceInfo();
+        updateWebChannelLabel();
         Toast.makeText(this, "切换到: " + webSiteNames.get(currentSiteIndex), Toast.LENGTH_SHORT).show();
     }
     
@@ -3176,29 +3214,38 @@ public class MainActivity extends AppCompatActivity {
         settings.setLoadWithOverviewMode(true);
         settings.setUseWideViewPort(true);
         settings.setUserAgentString("Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36");
-        settings.setBlockNetworkImage(false);
-        settings.setLoadsImagesAutomatically(true);
+        // 保持loadsImagesAutomatically=true以便拦截层返回1x1透明PNG，避免setBlockNetworkImage显示破图框
         settings.setCacheMode(WebSettings.LOAD_DEFAULT);
         settings.setPluginState(WebSettings.PluginState.ON);
         settings.setAllowFileAccessFromFileURLs(true);
         settings.setAllowUniversalAccessFromFileURLs(true);
 
-        // 文档创建时立即禁用WebRTC：央视频道的P2P模块会发起STUN/ICE打洞风暴（日志刷屏
-        // 的stun_port/socket_manager错误），叠加播放器JS把渲染主线程吃到100%饱和，
-        // 硬解码器喂数被饿死（media.metrics实测单次4秒延迟尖峰）→ 视频周期性卡顿。
-        // 本地播放走CDN的HLS流，P2P纯属浪费；文档创建时置空构造器让P2P SDK走禁用分支。
-        // 必须用document-start注入，晚于页面脚本执行就拦不住SDK初始化
+        // 探测真实 WebView 内核版本号，判断是否为 Chrome < 70 旧版引擎
+        int webViewMajor = 0;
         try {
-            androidx.webkit.WebViewCompat.addDocumentStartJavaScript(webView,
-                "(function(){try{window.RTCPeerConnection=undefined;"
-                    + "window.webkitRTCPeerConnection=undefined;"
-                    + "window.RTCDataChannel=undefined;"
-                    + "if(window.navigator&&navigator.mediaDevices){"
-                    + "try{navigator.mediaDevices.getUserMedia=undefined;}catch(e){}}"
-                    + "}catch(e){}})();",
-                java.util.Collections.singleton("*"));
-        } catch (Exception e) {
-            LogUtil.e("NewsLive", "addDocumentStartJavaScript failed", e);
+            android.content.pm.PackageInfo wvPkg = androidx.webkit.WebViewCompat.getCurrentWebViewPackage(this);
+            if (wvPkg != null && wvPkg.versionName != null) {
+                String[] parts = wvPkg.versionName.split("\\.");
+                if (parts.length > 0) webViewMajor = Integer.parseInt(parts[0]);
+                LogUtil.i("NewsLive", "WebView package: " + wvPkg.packageName + " v" + wvPkg.versionName);
+            }
+        } catch (Exception ignore) { }
+        legacyWebViewKernel = (webViewMajor > 0 && webViewMajor < 70) || Build.VERSION.SDK_INT <= 27;
+
+        // 文档创建时立即禁用WebRTC并注入Polyfill/清晰度Hook；
+        // 不支持 DOCUMENT_START_JAVASCRIPT 的旧版 WebView（如 Android 8.1 WebView 61）
+        // 改为在 shouldInterceptRequest 对主 HTML 头部直接注入。
+        docStartScriptSupported = androidx.webkit.WebViewFeature.isFeatureSupported(
+                androidx.webkit.WebViewFeature.DOCUMENT_START_SCRIPT);
+        if (docStartScriptSupported) {
+            try {
+                androidx.webkit.WebViewCompat.addDocumentStartJavaScript(webView,
+                    WebPlayOptimizer.buildEarlyBootJs(webVideoQualityCap, legacyWebViewKernel),
+                    java.util.Collections.singleton("*"));
+            } catch (Exception e) {
+                docStartScriptSupported = false;
+                LogUtil.w("NewsLive", "addDocumentStartJavaScript skipped: " + e.getMessage());
+            }
         }
 
         // 电视遥控器焦点导航支持
@@ -3234,6 +3281,7 @@ public class MainActivity extends AppCompatActivity {
             public void onPageFinished(WebView view, String url) {
                 super.onPageFinished(view, url);
                 isWebViewLoading = false;
+                webColdStartUntilMs = System.currentTimeMillis() + (lowEndDevice ? 60_000L : 20_000L);
                 cancelWebViewTimeoutTimer();
                 progressBar.setVisibility(View.GONE);
                 webViewRetryCount = 0;
@@ -3295,36 +3343,39 @@ public class MainActivity extends AppCompatActivity {
             public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
                 String url = request.getUrl().toString();
                 if (url != null && url.length() > 0) {
-                    String lower = url.toLowerCase();
-                    // 屏蔽广告和非必要资源，减少卡顿（保留视频流、页面、JS、CSS）
-                    if (lower.contains("admaster") || lower.contains("doubleclick") || lower.contains("googlesyndication")
-                        || lower.contains("umeng") || lower.contains("baidustatic")
-                        || (lower.endsWith(".gif") && !lower.contains("cctv"))
-                        || lower.contains("/ad/") || lower.contains("adserver") || lower.contains("ad delivery")
-                        || lower.contains("imasdk") || lower.contains("pubmatic") || lower.contains("rubiconproject")) {
-                        return new WebResourceResponse("text/plain", "utf-8", new java.io.ByteArrayInputStream("".getBytes()));
+                    String lower = url.toLowerCase(Locale.US);
+                    // 1) 屏蔽广告、P2P SDK、以及视频直播页非必需的配图/统计埋点/分享SDK/评论区
+                    WebResourceResponse blocked = WebPlayOptimizer.interceptRedundantResource(lower, webSourceUrl);
+                    if (blocked != null) return blocked;
+
+                    // 2) 不支持 DOCUMENT_START_JAVASCRIPT 的旧版 WebView：在主 HTML 头部直接注入早期脚本
+                    if (!docStartScriptSupported
+                            && request.isForMainFrame()
+                            && "GET".equalsIgnoreCase(request.getMethod())
+                            && WebPlayOptimizer.isVideoPage(url)) {
+                        WebResourceResponse htmlResp = WebPlayOptimizer.interceptMainHtmlWithBootScript(
+                                url, request.getRequestHeaders(), webVideoQualityCap, legacyWebViewKernel);
+                        if (htmlResp != null) return htmlResp;
                     }
-                    // 央视P2P加速SDK（hlsp2p.js）：与RTCPeerConnection禁用双保险。SDK加载失败时
-                    // 播放器走CDN分支直播，消除STUN/ICE打洞与P2P线程的CPU占用——document-start
-                    // 注入覆盖不到的执行环境（iframe/worker）靠这里兜底
-                    if (lower.contains("hlsp2p")) {
-                        LogUtil.d("NewsLive", "blocked P2P sdk: " + url);
-                        return new WebResourceResponse("text/plain", "utf-8", new java.io.ByteArrayInputStream("".getBytes()));
+
+                    // 3) 超大播放器核心脚本（live.worker.js 4.87MB / landscape index.js 2.35MB）本地持久化缓存
+                    WebResourceResponse cachedScript = WebPlayOptimizer.interceptHeavyPlayerScript(
+                            MainActivity.this, url, executorService);
+                    if (cachedScript != null) return cachedScript;
+
+                    if (lower.contains("vdn") && (lower.contains("live") || lower.contains("api"))
+                            && !lower.contains("p.data.cctv.com")) {
+                        LogUtil.d("NewsLive", "VDN API req: " + url);
                     }
                     boolean isStream = lower.endsWith(".m3u8") || lower.contains(".m3u8?")
                         || lower.endsWith(".mp4") || lower.contains(".mp4?")
                         || lower.endsWith(".flv") || lower.contains(".flv?");
-                    // 网页DRM流清晰度上限：低配盒子软解高清吃力，按配置把更高档位的
-                    // 播放列表请求改写到上限档（分片URI已绝对化，后续分片直接命中上限档）
+                    // 4) 网页DRM流清晰度上限：同时支持 ?BR=xx 改写与 ?b=200-2100 Master 播放列表裁剪
                     if (isStream && lower.contains(".m3u8") && !webVideoQualityCap.isEmpty()
                             && (lower.contains("cdrm") || lower.contains("kcdnvip") || lower.contains("cctv.cn"))) {
-                        String capped = capStreamVariantUrl(url, webVideoQualityCap);
-                        if (capped != null) {
-                            LogUtil.i("NewsLive", "清晰度上限(" + webVideoQualityCap + "): " + url
-                                    + " -> " + capped);
-                            WebResourceResponse cappedResp = fetchCappedPlaylist(capped);
-                            if (cappedResp != null) return cappedResp;
-                        }
+                        WebResourceResponse cappedResp = WebPlayOptimizer.handleQualityCappedPlaylist(
+                                url, webVideoQualityCap, request.getRequestHeaders());
+                        if (cappedResp != null) return cappedResp;
                     }
                     if (isStream) {
                         long now = System.currentTimeMillis();
@@ -3343,6 +3394,19 @@ public class MainActivity extends AppCompatActivity {
                                     candidateByVariant.put(variant, url);
                                     candidateTimeByVariant.put(variant, now);
                                 }
+                            }
+                            // 静默续 key 场景：一旦嗅探到新 m3u8 地址即刻完成 harvest 并卸载后台 WebView，
+                            // 避免旧版 WebView 61 在后台继续初始化播放器/解码而触发 Chrome_InProcRe 崩溃
+                            if (silentRefreshPending && keyRewriteCapable && lower.contains(".m3u8")
+                                    && player != null && playerContainer != null
+                                    && playerContainer.getVisibility() == View.VISIBLE) {
+                                final String harvestedUrl = url;
+                                runOnUiThread(() -> {
+                                    if (silentRefreshPending && player != null && player.isPlaying()) {
+                                        completeSilentRefreshAsHarvest(harvestedUrl);
+                                    }
+                                });
+                                return null;
                             }
                             // 录播会话：新候选喂给中继续key，随后收网页（消除双解码）
                             if (lower.contains(".m3u8")) {
@@ -3365,6 +3429,30 @@ public class MainActivity extends AppCompatActivity {
         });
         
         webView.setWebChromeClient(new WebChromeClient() {
+            private android.graphics.Bitmap defaultPoster;
+
+            @Override
+            public android.graphics.Bitmap getDefaultVideoPoster() {
+                if (defaultPoster == null) {
+                    defaultPoster = android.graphics.Bitmap.createBitmap(1, 1, android.graphics.Bitmap.Config.ARGB_8888);
+                    defaultPoster.eraseColor(0xFF000000);
+                }
+                return defaultPoster;
+            }
+
+            @Override
+            public boolean onConsoleMessage(android.webkit.ConsoleMessage cm) {
+                if (cm != null) {
+                    String m = cm.message();
+                    if (cm.messageLevel() == android.webkit.ConsoleMessage.MessageLevel.ERROR) {
+                        LogUtil.w("NewsLive-JS", m + " (" + cm.sourceId() + ":" + cm.lineNumber() + ")");
+                    } else if (m != null && (m.contains("CCTV") || m.contains("CNTV") || m.contains("wasm") || m.contains("WASM"))) {
+                        LogUtil.d("NewsLive-JS", m);
+                    }
+                }
+                return super.onConsoleMessage(cm);
+            }
+
             @Override
             public void onProgressChanged(WebView view, int newProgress) {
                 if (newProgress < 100) {
@@ -3500,15 +3588,16 @@ public class MainActivity extends AppCompatActivity {
     
     private void startWebViewTimeoutTimer() {
         cancelWebViewTimeoutTimer();
+        final long timeoutMs = lowEndDevice ? 65_000L : WEBVIEW_LOAD_TIMEOUT;
         webViewTimeoutRunnable = () -> {
             if (isWebViewLoading) {
                 long elapsed = System.currentTimeMillis() - webViewLoadStartTime;
-                if (elapsed > WEBVIEW_LOAD_TIMEOUT) {
+                if (elapsed > timeoutMs) {
                     handleWebViewTimeout();
                 }
             }
         };
-        handler.postDelayed(webViewTimeoutRunnable, WEBVIEW_LOAD_TIMEOUT);
+        handler.postDelayed(webViewTimeoutRunnable, timeoutMs);
     }
     
     private void cancelWebViewTimeoutTimer() {
@@ -3633,6 +3722,7 @@ public class MainActivity extends AppCompatActivity {
     private void injectFocusStyle() {
         String css = "(function(){" +
             "if (window.__focusStyleInjected) return;" +
+            "var root = document.head || document.documentElement; if (!root) return;" +
             "window.__focusStyleInjected = true;" +
             "var style = document.createElement('style');" +
             "style.innerHTML = '" +
@@ -3640,7 +3730,7 @@ public class MainActivity extends AppCompatActivity {
             "a:focus,button:focus,input:focus,select:focus,textarea:focus,[tabindex]:focus,[role=button]:focus{outline:3px solid #FF9800 !important;background-color:rgba(255,152,0,0.2) !important;}" +
             "video:focus{outline:4px solid #4CAF50 !important;}" +
             "';" +
-            "document.head.appendChild(style);" +
+            "root.appendChild(style);" +
             "})();";
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
             webView.evaluateJavascript(css, null);
@@ -3658,9 +3748,8 @@ public class MainActivity extends AppCompatActivity {
             "    if (video.querySelector('source')) {" +
             "      src = video.querySelector('source').src || src;" +
             "    }" +
-            "    if (src && src.indexOf('blob:') === -1) {" +
-            "    if (finalSrc && window.AndroidVideoBridge) {" +
-            "      window.AndroidVideoBridge.onVideoPlaying(finalSrc);" +
+            "    if (src && src.indexOf('blob:') === -1 && window.AndroidVideoBridge) {" +
+            "      window.AndroidVideoBridge.onVideoPlaying(src);" +
             "    }" +
             "  } catch(e) {}" +
             "}" +
@@ -3795,7 +3884,7 @@ public class MainActivity extends AppCompatActivity {
             "    });" +
             "  });" +
             "});" +
-            "observer.observe(document.body, {childList: true, subtree: true});" +
+            "if (document.body) observer.observe(document.body, {childList: true, subtree: true});" +
             "" +
             "document.addEventListener('click', function(e) {" +
             "  var target = e.target;" +
@@ -3859,6 +3948,7 @@ public class MainActivity extends AppCompatActivity {
                 "return JSON.stringify({success: false, retry: " + retryCount + "});" +
                 "})();";
 
+            if (!isWebViewActiveForJs()) return;
             webView.evaluateJavascript(js, result -> {
                 try {
                     if (result == null || result.equals("null") || result.isEmpty()) {
@@ -3920,14 +4010,7 @@ public class MainActivity extends AppCompatActivity {
                                     completeSilentRefreshAsHarvest(videoUrl);
                                     return;
                                 }
-                                webView.setVisibility(View.GONE);
-                                // 暂停并静音网页视频：释放解码器与内存，避免与ExoPlayer抢资源。
-                                // 网页播放器暂停后不再产生新key，需要新key时由预取机制静默刷新网页。
-                                webView.evaluateJavascript(
-                                    "(function(){try{window.__nlKeepPaused=true;" +
-                                    "var vs=document.querySelectorAll('video');" +
-                                    "for(var i=0;i<vs.length;i++){vs[i].muted=true;try{vs[i].pause();}catch(e){}}}" +
-                                    "catch(e){}})();", null);
+                                pauseWebViewForExoPlayer();
                                 playerContainer.setVisibility(View.VISIBLE);
                                 if (player == null) {
                                     initPlayer();
@@ -4026,11 +4109,12 @@ public class MainActivity extends AppCompatActivity {
             "}" +
             "return 'no play method found';" +
             "})();";
+        if (!isWebViewActiveForJs()) return;
         webView.evaluateJavascript(js, result -> {
             // 3秒后确认：视频仍在暂停且数据就绪（起播失败）时，仅用video.play()重试
             // （幂等，对已播视频无副作用；不点按钮避免toggle把视频暂停）
             handler.postDelayed(() -> {
-                if (webView == null || !useWebMode) return;
+                if (!isWebViewActiveForJs()) return;
                 if (attempt >= maxAttempts) return;
                 String playJs = "(function(){try{" +
                     "function findVideo(doc){try{var v=doc.querySelector('video');if(v)return v;}catch(e){}" +
@@ -4047,7 +4131,7 @@ public class MainActivity extends AppCompatActivity {
                     "if(!v)return 'no-video';" +
                     "return (v.paused&&v.readyState>=2)?'paused-stalled':'playing';}catch(e){return 'err';}})();";
                 webView.evaluateJavascript(checkJs, r -> {
-                    if (r != null && r.contains("paused-stalled")) {
+                    if (r != null && r.contains("paused-stalled") && isWebViewActiveForJs()) {
                         webView.evaluateJavascript(playJs, p2 ->
                             autoClickPlayButtonWithRetry(attempt + 1));
                     }
@@ -4604,9 +4688,15 @@ public class MainActivity extends AppCompatActivity {
         f.delete();
     }
 
-    /** 配置页的清晰度上限下拉选项（按当前值选中） */
+    /** 配置页的清晰度上限下拉选项（按真实码率从低到高排序：md < hd < ud < td） */
     private String webVideoQualityCapOptions() {
-        String[][] opts = {{"", "不限制（按页面自适应）"}, {"td", "流畅 td"}, {"ud", "低清 ud"}, {"md", "标清 md"}, {"hd", "高清 hd"}};
+        String[][] opts = {
+            {"", "不限制（按页面自适应）"},
+            {"md", "流畅 md (360p/600k，弱网/低配推荐)"},
+            {"hd", "清晰 hd (480p/900k)"},
+            {"ud", "高清 ud (576p/1350k)"},
+            {"td", "超清 td (720p/1800k)"}
+        };
         StringBuilder sb = new StringBuilder();
         for (String[] o : opts) {
             sb.append("<option value='").append(o[0]).append("'");
@@ -4614,65 +4704,6 @@ public class MainActivity extends AppCompatActivity {
             sb.append(">").append(o[1]).append("</option>");
         }
         return sb.toString();
-    }
-
-    /**
-     * 把网页播放器请求的 DRM 播放列表档位压到配置上限：BR=hd 的请求在 cap=md 时改写为
-     * BR=md。返回改写后的URL；无需改写（未设上限/档位不高于上限/档位未知）返回 null。
-     */
-    private String capStreamVariantUrl(String url, String cap) {
-        java.util.regex.Matcher m = java.util.regex.Pattern.compile("[?&]BR=([a-z]+)").matcher(url);
-        if (!m.find()) return null;
-        Integer curTier = VARIANT_TIER.get(m.group(1));
-        Integer capTier = VARIANT_TIER.get(cap);
-        if (curTier == null || capTier == null || curTier <= capTier) return null;
-        return url.substring(0, m.start(1)) + cap + url.substring(m.end(1));
-    }
-
-    /**
-     * 取改写后档位的播放列表并返回给 WebView：分片URI全部绝对化（基于改写后档位的
-     * 地址解析，分片才能落到正确的档位目录）。失败返回 null，调用方回退直连原始请求。
-     */
-    private WebResourceResponse fetchCappedPlaylist(String url) {
-        HttpURLConnection conn = null;
-        try {
-            conn = (HttpURLConnection) new URL(url).openConnection();
-            conn.setConnectTimeout(8000);
-            conn.setReadTimeout(10000);
-            conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36");
-            conn.setRequestProperty("Referer", "https://tv.cctv.com/");
-            int code = conn.getResponseCode();
-            if (code != 200) return null;
-            java.io.BufferedReader r = new java.io.BufferedReader(
-                    new java.io.InputStreamReader(conn.getInputStream(), "UTF-8"));
-            StringBuilder sb = new StringBuilder(4096);
-            String line;
-            while ((line = r.readLine()) != null) {
-                if (!line.isEmpty() && line.charAt(0) != '#') {
-                    sb.append(resolveUrl(url, line)).append('\n');
-                } else {
-                    sb.append(line).append('\n');
-                }
-            }
-            r.close();
-            byte[] body = sb.toString().getBytes("UTF-8");
-            return new WebResourceResponse("application/vnd.apple.mpegurl", "utf-8",
-                    new java.io.ByteArrayInputStream(body));
-        } catch (Exception e) {
-            LogUtil.w("NewsLive", "清晰度上限取流失败，回退原始请求: " + e);
-            return null;
-        } finally {
-            try { if (conn != null) conn.disconnect(); } catch (Exception ignore) { }
-        }
-    }
-
-    private static String resolveUrl(String base, String uri) {
-        try {
-            if (uri.startsWith("http://") || uri.startsWith("https://")) return uri;
-            return new URL(new URL(base), uri).toString();
-        } catch (Exception e) {
-            return uri;
-        }
     }
 
     // ---------------------------------------------------------------- 应用自更新
@@ -4791,11 +4822,14 @@ public class MainActivity extends AppCompatActivity {
         if (isFinishing() || isDestroyed()) return;
         File apk = updateApkFile;
         if (apk == null || !apk.exists()) return;
+        String ver = updateLatestVersion != null && !updateLatestVersion.isEmpty()
+                ? "v" + updateLatestVersion : "新版本";
+        String sizeInfo = String.format(Locale.US, "%.1fMB", apk.length() / (1024f * 1024f));
         new android.app.AlertDialog.Builder(MainActivity.this)
-                .setTitle("更新已就绪")
-                .setMessage("新版本安装包已后台下载完成，是否立即安装？（安装过程中应用会重启）")
+                .setTitle("发现新版本 " + ver)
+                .setMessage("新版本安装包（" + sizeInfo + "）已自动下载完成，是否立即安装？\n\n选择「稍后」可继续观看，随时在配置页点击「立即安装」手动完成更新。")
                 .setPositiveButton("立即安装", (d, w) -> installReadyUpdate())
-                .setNegativeButton("稍后", null)
+                .setNegativeButton("稍后手动安装", null)
                 .show();
     }
 
@@ -5312,10 +5346,12 @@ public class MainActivity extends AppCompatActivity {
                     wv.evaluateJavascript(
                             "(function(){try{window.__nlKeepPaused=true;"
                                     + "var vs=document.querySelectorAll('video');"
-                                    + "for(var i=0;i<vs.length;i++){vs[i].muted=true;try{vs[i].pause();}catch(e){}}}"
+                                    + "for(var i=0;i<vs.length;i++){vs[i].muted=true;try{vs[i].pause();}catch(e){}}"
                                     + "}catch(e){}})();", null);
                 } catch (Exception ignore) { }
                 try {
+                    wv.stopLoading();
+                    wv.loadUrl("about:blank");
                     wv.onPause();
                     wv.pauseTimers();
                     wv.setVisibility(View.GONE);
@@ -5398,7 +5434,8 @@ public class MainActivity extends AppCompatActivity {
                     Toast.LENGTH_LONG).show();
             return;
         }
-        int depthSec = (int) Math.max(30, Math.min(3600, Math.ceil(1800 * deficit)));
+        // 首次等待封顶 120 秒，避免用户因带宽略不足被迫黑屏干等几十分钟；攒够先播，后续由中继边录边看
+        int depthSec = (int) Math.max(30, Math.min(120, Math.ceil(1800 * deficit)));
         beginAutoCache(depthSec, "网速持续偏慢（" + Math.round(emaNetKB) + "KB/s，频道码率 "
                 + Math.round(emaBitrateKB) + "KB/s）");
     }
@@ -5424,7 +5461,7 @@ public class MainActivity extends AppCompatActivity {
         liveStallTimes.clear();
         double deficit = (emaBitrateKB > 40 && emaNetKB > 0)
                 ? Math.max(0.02, 1 - emaNetKB / emaBitrateKB) : 0.05;
-        int depthSec = (int) Math.max(30, Math.min(3600, Math.ceil(1800 * deficit)));
+        int depthSec = (int) Math.max(30, Math.min(120, Math.ceil(1800 * deficit)));
         beginAutoCache(depthSec, "该频道反复卡顿（5 分钟内 3 次卡满 2 秒），网络不稳定");
     }
 
@@ -5724,7 +5761,18 @@ public class MainActivity extends AppCompatActivity {
                         // 无缝预载进行中时不弹转圈：旧画面还在播，短暂缓冲不该打扰观看
                         if (!finalSilent && pendingPlayer == null) {
                             progressBar.setVisibility(View.VISIBLE);
-                            rebufCount[0]++; // 仅统计,不触发换源(偶发缓冲是直播常态,误换会陷入换台循环)
+                            rebufCount[0]++;
+                            // 弱网下直连频繁缓冲：主动将 ExoPlayer 视频码率上限压低一档以换取连续播放
+                            if (!relayPlaybackActive && rebufCount[0] >= 3) {
+                                int curMax = player.getTrackSelectionParameters().maxVideoBitrate;
+                                int targetCap = curMax > 700_000 ? 600_000 : 400_000;
+                                if (curMax > targetCap) {
+                                    player.setTrackSelectionParameters(
+                                        player.getTrackSelectionParameters().buildUpon()
+                                            .setMaxVideoBitrate(targetCap).build());
+                                    LogUtil.i("NewsLive", "ExoPlayer 弱网频繁缓冲，自动压低最高码率至 " + (targetCap / 1000) + "kbps");
+                                }
+                            }
                         }
                         if (!finalSilent) ChannelStats.get(MainActivity.this).bufferStart();
                         bufferingTime[0] = 0;
@@ -6289,14 +6337,16 @@ public class MainActivity extends AppCompatActivity {
         webRefreshFallbackCount = 0;
         lastDetectedVideoUrl = videoUrl;
         LogUtil.i("NewsLive", "Silent refresh: keys harvested, playback continues seamlessly");
-        // 静音并暂停网页视频，释放解码资源
-        webView.evaluateJavascript(
-            "(function(){try{window.__nlKeepPaused=true;" +
-            "var vs=document.querySelectorAll('video');" +
-            "for(var i=0;i<vs.length;i++){vs[i].muted=true;try{vs[i].pause();}catch(e){}}}" +
-            "catch(e){}})();", null);
-        webView.onPause();
-        webView.pauseTimers();
+        // 直接卸载后台网页并挂起定时器，避免旧内核 WebView 残留活跃页面/解码器触发 Chrome_InProcRe 崩溃
+        if (webView != null) {
+            try {
+                webView.stopLoading();
+                webView.loadUrl("about:blank");
+                webView.onPause();
+                webView.pauseTimers();
+                webView.setVisibility(View.GONE);
+            } catch (Exception ignore) { }
+        }
     }
 
     /** 主动轮换（key养护）：key过期由数据源层透明重写（KeyRewritingDataSource）处理，
@@ -6318,11 +6368,19 @@ public class MainActivity extends AppCompatActivity {
             if ((playing || relayAlive) && keyRewriteCapable && currentPlayStartTime > 0
                     && System.currentTimeMillis() - currentPlayStartTime > PREFETCH_AFTER_MS
                     && System.currentTimeMillis() - lastKeyHarvestTime > KEY_HARVEST_INTERVAL_MS) {
-                lastKeyHarvestTime = System.currentTimeMillis();
-                LogUtil.i("NewsLive", "Rotation: harvest fresh keys via silent web refresh");
-                refreshVideoFromWeb(true);
-                // harvest完不留网页后台解码（只限录播会话；正常播放由无缝切换自行收网页）
-                if (relayAlive) scheduleWebPauseAfterHarvest(20_000);
+                if (legacyWebViewKernel && webSourceUrl != null
+                        && webSourceUrl.toLowerCase(Locale.US).contains("m-live.cctvnews.cctv.com")) {
+                    // Android 8.1 WebView 61 (Chrome_InProcRe) 在同一进程内二次加载 m-live.cctvnews.cctv.com
+                    // 会稳定触发 V8 崩溃 (SIGSEGV +0x2b09c / V8Initializer.cpp(79))，跳过定时后台重载
+                    lastKeyHarvestTime = System.currentTimeMillis();
+                    LogUtil.i("NewsLive", "Rotation: skip silent web reload on legacy WebView kernel");
+                } else {
+                    lastKeyHarvestTime = System.currentTimeMillis();
+                    LogUtil.i("NewsLive", "Rotation: harvest fresh keys via silent web refresh");
+                    refreshVideoFromWeb(true);
+                    // harvest完不留网页后台解码（只限录播会话；正常播放由无缝切换自行收网页）
+                    if (relayAlive) scheduleWebPauseAfterHarvest(20_000);
+                }
             }
             // 始终自续期（harvest完成后由本循环按间隔继续巡检）
             handler.postDelayed(holder[0], STREAM_ROTATE_INTERVAL_MS);
@@ -6407,16 +6465,40 @@ public class MainActivity extends AppCompatActivity {
             // 注意：不能调loadWebSource()（它会切WebView可见/隐藏播放器导致闪屏），直接loadUrl
             silentRefreshPending = true;
             webViewRetryCount = 0;
+            // 旧版 WebView 61 在同一实例上经 pauseTimers/resumeTimers 后二次加载大型直播页
+            // 会稳定触发 Chrome_InProcRe V8 JIT 崩溃 (SIGSEGV +0x2b09c)；静默续 key 前先重建干净实例
+            if (legacyWebViewKernel && webView != null) {
+                try {
+                    ViewGroup parent = (ViewGroup) webView.getParent();
+                    if (parent != null) {
+                        int index = parent.indexOfChild(webView);
+                        parent.removeView(webView);
+                        try {
+                            webView.stopLoading();
+                            webView.loadUrl("about:blank");
+                            webView.destroy();
+                        } catch (Exception ignore) { }
+                        WebView fresh = new WebView(this);
+                        fresh.setId(R.id.web_view);
+                        fresh.setBackgroundColor(0xFF000000);
+                        parent.addView(fresh, Math.max(index, 0),
+                            new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT,
+                                FrameLayout.LayoutParams.MATCH_PARENT));
+                        webView = fresh;
+                        initWebView();
+                        LogUtil.i("NewsLive", "Silent refresh: recreated clean WebView for legacy kernel");
+                    }
+                } catch (Exception e) {
+                    LogUtil.w("NewsLive", "Silent refresh recreate failed: " + e.getMessage());
+                }
+            }
             // 关键修复：切到播放器模式时WebView被onPause/pauseTimers挂起，页面JS完全停摆，
             // 不恢复定时器的话视频永远播不起来，静默刷新拿不到新地址 → 播放一段时间后必卡死
             webView.setVisibility(View.INVISIBLE);
+            webView.stopLoading();
             webView.onResume();
             webView.resumeTimers();
-            if (webView.getUrl() == null || !webView.getUrl().equals(webSourceUrl)) {
-                webView.loadUrl(webSourceUrl);
-            } else {
-                webView.reload();
-            }
+            webView.loadUrl(webSourceUrl);
             // 静默兜底定时器：60秒后仍未拿到新地址则再试（不弹Toast）
             cancelWebRefreshFallback();
             if (webRefreshFallbackCount < MAX_WEB_REFRESH_FALLBACK) {
@@ -6477,9 +6559,7 @@ public class MainActivity extends AppCompatActivity {
     /** 检查WebView视频是否正在播放（支持iframe内的video），播放后触发全屏
      *  retryIndex: 重试次数，最多5次，每次间隔2秒 */
     private void checkWebVideoPlayingAndFullscreen(int retryIndex) {
-        if (webView == null) return;
-        // 播放器模式下不轮询（WebView已让位给ExoPlayer，轮询会干扰播放）
-        if (playerContainer != null && playerContainer.getVisibility() == View.VISIBLE) return;
+        if (!isWebViewActiveForJs()) return;
         // 检查主document和同源iframe内的video播放状态
         String checkJs = "(function(){try{" +
             "function checkDoc(doc){try{var v=doc.querySelector('video');if(v&&!v.paused&&v.currentTime>0)return 'playing';}catch(e){}return '';}" +
@@ -6533,7 +6613,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void requestWebVideoFullscreen(boolean allowRetry) {
-        if (webView == null) return;
+        if (!isWebViewActiveForJs()) return;
         if (isWebVideoFullscreenRequested) {
             hideSwitchOverlay(); // CSS已注入过，直接收起换台遮罩
             return;
@@ -6600,7 +6680,7 @@ public class MainActivity extends AppCompatActivity {
                 isWebVideoFullscreenRequested = false;
                 fullscreenRetryCount++;
                 handler.postDelayed(() -> {
-                    if (useWebMode && webView != null) {
+                    if (isWebViewActiveForJs()) {
                         requestWebVideoFullscreen(true);
                     }
                 }, 2500);
@@ -6611,66 +6691,75 @@ public class MainActivity extends AppCompatActivity {
     }
 
     /** 启动WebView视频卡顿检测：定时检查currentTime是否推进
-     *  关键策略：readyState<3（加载/缓冲中）不判卡顿；刷新后30秒冷却期避免连续刷新
-     *  恢复策略：卡顿时优先用ExoPlayer接管播放（解码更稳定），无可用流地址才刷新页面 */
+     *  关键策略：冷启动期与低配设备放宽渲染无响应容忍度；缓冲久卡自动降档清晰度；无可用流才刷新页面 */
     private void startWebVideoStallDetector() {
         stopWebVideoStallDetector();
         lastWebVideoTime = -1;
         webVideoStallCount = 0;
+        webBufferStallSec = 0;
         stallCheckPending = false;
         stallHungCount = 0;
+        final int intervalMs = lowEndDevice ? 8000 : WEB_STALL_CHECK_INTERVAL;
+        final int maxHungCount = lowEndDevice ? 6 : 5;
         final String checkJs = "(function(){try{" +
-            "function findVideo(doc){try{var v=doc.querySelector('video');if(v)return v;}catch(e){}return null;}" +
-            "var v=findVideo(document);" +
-            "if(!v){var iframes=document.querySelectorAll('iframe');for(var i=0;i<iframes.length;i++){try{if(iframes[i].contentDocument){v=findVideo(iframes[i].contentDocument);if(v)break;}}catch(e){}}}" +
+            "var v=window.__nlVideoRef;" +
+            "if(!v||!v.isConnected){" +
+            "  function findVideo(doc){try{var el=doc.querySelector('video');if(el)return el;}catch(e){}return null;}" +
+            "  v=findVideo(document);" +
+            "  if(!v){var iframes=document.querySelectorAll('iframe');for(var i=0;i<iframes.length;i++){try{if(iframes[i].contentDocument){v=findVideo(iframes[i].contentDocument);if(v)break;}}catch(e){}}}" +
+            "  if(v)window.__nlVideoRef=v;" +
+            "}" +
             "if(!v)return 'no-video';" +
             "return JSON.stringify({t:v.currentTime,paused:v.paused,ready:v.readyState,vw:v.videoWidth,vh:v.videoHeight,muted:v.muted});}catch(e){return 'err';}})();";
         webVideoStallRunnable = new Runnable() {
             @Override
             public void run() {
-                if (webView == null) return;
-                // 页面加载期间渲染器忙是常态（重页面要几十秒），JS回询迟响应≠挂起；
-                // 此期间不做挂起累计，否则加载到一半被误判重建、页面从头再来
-                if (isWebViewLoading) {
+                if (!isWebViewActiveForJs()) {
                     stallCheckPending = false;
                     stallHungCount = 0;
-                    handler.postDelayed(this, WEB_STALL_CHECK_INTERVAL);
+                    return;
+                }
+                if (webView == null) return;
+                // 页面加载期或冷启动宽限期内（低配设备初始化 4.87MB WASM 模块需 10~25s），
+                // 主线程短暂饱和属正常现象，绝不累计挂起计数以免误杀重建死循环
+                if (isWebViewLoading || System.currentTimeMillis() < webColdStartUntilMs) {
+                    stallCheckPending = false;
+                    stallHungCount = 0;
+                    handler.postDelayed(this, intervalMs);
                     return;
                 }
                 if (stallCheckPending) {
-                    // 上一轮查询迟迟没有回调：渲染进程可能已挂起/崩溃
                     stallHungCount++;
-                    webVideoStallCount += WEB_STALL_CHECK_INTERVAL / 1000;
+                    webVideoStallCount += intervalMs / 1000;
                     LogUtil.w("NewsLive", "StallCheck: renderer no response x" + stallHungCount);
                 } else {
                     stallCheckPending = true;
                     webView.evaluateJavascript(checkJs, result -> {
                         stallCheckPending = false;
                         stallHungCount = 0;
-                        processStallCheckResult(result);
+                        processStallCheckResult(result, intervalMs);
                     });
                 }
-                // 连续3轮无响应：判定渲染进程挂起/崩溃，重建WebView恢复
-                if (stallHungCount >= 3) {
+                if (stallHungCount >= maxHungCount) {
                     stallHungCount = 0;
                     webVideoStallCount = 0;
                     stallCheckPending = false;
                     Toast.makeText(MainActivity.this, "播放器异常，正在自动恢复...", Toast.LENGTH_SHORT).show();
                     recreateWebView();
-                    return; // 重建后会重新启动检测
+                    return;
                 }
-                // 看门狗自续：无论回调是否返回都保持检测循环
-                // （旧实现依赖回调续期，渲染器挂起后看门狗静默死亡，再也没人救活播放）
-                handler.postDelayed(this, WEB_STALL_CHECK_INTERVAL);
+                handler.postDelayed(this, intervalMs);
             }
         };
-        handler.postDelayed(webVideoStallRunnable, WEB_STALL_CHECK_INTERVAL);
+        handler.postDelayed(webVideoStallRunnable, intervalMs);
     }
 
-    /** 处理卡顿查询结果：currentTime推进/暂停/缓冲判定 + 卡顿恢复动作 */
-    private void processStallCheckResult(String result) {
+    /** 处理卡顿查询结果：currentTime推进/暂停/持续缓冲判定 + 弱网自动降档与恢复 */
+    private void processStallCheckResult(String result, int intervalMs) {
+        int stepSec = Math.max(1, intervalMs / 1000);
         if (result == null || result.contains("no-video") || result.contains("err")) {
-            webVideoStallCount++;
+            webVideoStallCount += stepSec;
+            webBufferStallSec = 0;
         } else {
             try {
                 String jsonStr = result.replace("\\\"", "\"").replaceAll("^\"|\"$", "");
@@ -6678,42 +6767,58 @@ public class MainActivity extends AppCompatActivity {
                 double currentTime = json.optDouble("t", 0);
                 boolean paused = json.optBoolean("paused", true);
                 int readyState = json.optInt("ready", 0);
-                LogUtil.d("NewsLive", "StallCheck: t=" + currentTime + " paused=" + paused + " ready=" + readyState + " stallCount=" + webVideoStallCount);
-                // readyState < 3 (HAVE_FUTURE_DATA)：视频正在加载/缓冲，不判定卡顿
+                LogUtil.d("NewsLive", "StallCheck: t=" + currentTime + " paused=" + paused
+                    + " ready=" + readyState + " stall=" + webVideoStallCount + " bufStall=" + webBufferStallSec);
                 if (readyState < 3) {
                     webVideoStallCount = 0;
+                    // 已开播过的视频若持续卡在缓冲态(>16s)，说明当前画质超出弱网吞吐，触发自动降档
+                    if (currentTime > 0 && !paused) {
+                        webBufferStallSec += stepSec;
+                    } else {
+                        webBufferStallSec = 0;
+                    }
                 } else if (paused) {
-                    // 视频暂停且能播放，可能卡住
-                    webVideoStallCount += WEB_STALL_CHECK_INTERVAL / 1000;
+                    webBufferStallSec = 0;
+                    webVideoStallCount += stepSec;
                 } else if (lastWebVideoTime >= 0 && currentTime == lastWebVideoTime) {
-                    // 非暂停但currentTime没推进，真正卡顿
-                    webVideoStallCount += WEB_STALL_CHECK_INTERVAL / 1000;
+                    webBufferStallSec = 0;
+                    webVideoStallCount += stepSec;
                 } else {
-                    // 正常推进，重置计数
+                    webBufferStallSec = 0;
                     webVideoStallCount = 0;
                 }
                 lastWebVideoTime = currentTime;
             } catch (Exception e) {
-                webVideoStallCount++;
+                webVideoStallCount += stepSec;
             }
         }
-        if (webVideoStallCount >= WEB_STALL_THRESHOLD) {
-            // 冷却期内不刷新，计数保留，冷却期一到立即恢复
+        boolean bufferStalled = webBufferStallSec >= 16;
+        if (webVideoStallCount >= WEB_STALL_THRESHOLD || bufferStalled) {
             long now = System.currentTimeMillis();
             if (now - lastStallRefreshTime < STALL_REFRESH_COOLDOWN_MS) {
-                LogUtil.d("NewsLive", "Stall detected but in cooldown (" + (now - lastStallRefreshTime) / 1000 + "s since last refresh), keep counting");
+                LogUtil.d("NewsLive", "Stall detected but in cooldown (" + (now - lastStallRefreshTime) / 1000 + "s since last refresh)");
             } else {
                 webVideoStallCount = 0;
+                webBufferStallSec = 0;
                 lastStallRefreshTime = now;
-                // 优先尝试用ExoPlayer接管播放（解码管线更稳定，不受WebView解码器故障影响）
+                // 优先尝试用ExoPlayer接管非DRM直链流
                 if (!lastDetectedVideoUrl.isEmpty() && !isDrmStream(lastDetectedVideoUrl)) {
                     LogUtil.w("NewsLive", "WebView video stalled, switching to ExoPlayer: " + lastDetectedVideoUrl);
                     Toast.makeText(MainActivity.this, "视频卡顿，切换播放器恢复...", Toast.LENGTH_SHORT).show();
                     switchToPlayerMode(lastDetectedVideoUrl);
                 } else {
-                    // 无可用流地址或DRM流，刷新当前页面
-                    LogUtil.w("NewsLive", "WebView video stalled " + WEB_STALL_THRESHOLD + "s, refreshing current page");
-                    Toast.makeText(MainActivity.this, "视频卡顿，正在刷新...", Toast.LENGTH_SHORT).show();
+                    // DRM 网页源弱网卡顿：自动阶梯降档清晰度后再刷新，避免原地拉高码率重复卡死
+                    String nextCap = WebPlayOptimizer.stepDownQualityCap(webVideoQualityCap);
+                    if (nextCap != null && WebPlayOptimizer.isVideoPage(webSourceUrl)) {
+                        webVideoQualityCap = nextCap;
+                        prefs.edit().putString(KEY_WEB_VIDEO_QUALITY_CAP, webVideoQualityCap).apply();
+                        String label = WebPlayOptimizer.qualityCapLabel(nextCap);
+                        LogUtil.w("NewsLive", "网页播放卡顿，自动降档清晰度至 " + nextCap + " (" + label + ")");
+                        Toast.makeText(MainActivity.this, "弱网卡顿，已切换" + label + "重载...", Toast.LENGTH_SHORT).show();
+                    } else {
+                        LogUtil.w("NewsLive", "WebView video stalled, refreshing current page");
+                        Toast.makeText(MainActivity.this, "视频卡顿，正在刷新...", Toast.LENGTH_SHORT).show();
+                    }
                     refreshVideoFromWeb();
                 }
             }
@@ -6787,6 +6892,7 @@ public class MainActivity extends AppCompatActivity {
 
         isWebViewLoading = true;
         webViewLoadStartTime = System.currentTimeMillis();
+        webColdStartUntilMs = System.currentTimeMillis() + (lowEndDevice ? 65_000L : 20_000L);
         webViewRetryCount = 0;
         // 新页面加载：全屏CSS状态复位（页面内样式元素已随旧页面销毁，需重新注入）
         isWebVideoFullscreenRequested = false;
@@ -6821,19 +6927,19 @@ public class MainActivity extends AppCompatActivity {
             .setDefaultRequestProperties(requestHeaders);
 
         int minBuffer = Math.max(bufferMinMs, 10000);
-        int maxBuffer = Math.max(bufferMaxMs, 60000);
-        int startBuffer = Math.max(startBufferMs, 5000);
-        // 关键修正：第4个参数是"卡过一次后要缓冲到多少才继续播"，原先直接复用 minBuffer，
-        // 于是 bufferMin 调多大，卡一次就要干等多久（调成 10 分钟等于卡一次看 10 分钟黑屏）。
-        // 恢复阈值固定为起播缓冲量级，与缓存深度解耦。
-        int rebufferResume = Math.min(Math.max(startBuffer, 8000), 30000);
+        int maxBuffer = lowEndDevice ? Math.min(Math.max(bufferMaxMs, 25000), 30000) : Math.max(bufferMaxMs, 60000);
+        int startBuffer = lowEndDevice ? Math.min(Math.max(startBufferMs, 3500), 5000) : Math.max(startBufferMs, 4000);
+        // 关键修正：恢复阈值固定在 3.5~6 秒，消除卡一次黑屏等十几秒的问题；
+        // 低内存设备控制 backBuffer 为 5 秒与 16MB 字节上限，避免引发系统 kswapd0 换页抖动
+        int rebufferResume = Math.min(Math.max(startBuffer, 3500), 6000);
+        int backBufferMs = lowEndDevice ? 5000 : maxBuffer;
+        int targetBytes = lowEndDevice ? 16 * 1024 * 1024 : -1;
 
         DefaultLoadControl loadControl = new DefaultLoadControl.Builder()
-            // 起播缓冲默认8000ms（旧值5000ms在弱网下起播后遇波动必小卡一次）
             .setBufferDurationsMs(minBuffer, maxBuffer, startBuffer, rebufferResume)
             .setPrioritizeTimeOverSizeThresholds(true)
-            .setBackBuffer(maxBuffer, true)
-            .setTargetBufferBytes(-1)
+            .setBackBuffer(backBufferMs, true)
+            .setTargetBufferBytes(targetBytes)
             .build();
 
         // 启用解码器回退：硬件解码失败时自动切换到软件解码
@@ -6849,11 +6955,10 @@ public class MainActivity extends AppCompatActivity {
         DefaultMediaSourceFactory mediaSourceFactory = new DefaultMediaSourceFactory(this)
             .setDataSourceFactory(wrappedFactory);
 
-        // 带宽估计器初始值与下方码率上限一致：
-        // 冷启动时估计为空，ABR会保守地从低码率变体开始播，几秒后测得带宽充足再升档，
-        // 解码器重建造成"第一次启动播放5秒左右必卡一下"；给定初始值后首次即选中正确变体
+        // 带宽估计器初始值与下方码率上限一致（低配设备适当保守以更快稳住首帧）
+        long initBitrate = lowEndDevice ? Math.min(maxVideoBitrateBps, 650_000L) : maxVideoBitrateBps;
         DefaultBandwidthMeter bandwidthMeter = new DefaultBandwidthMeter.Builder(this)
-            .setInitialBitrateEstimate(maxVideoBitrateBps)
+            .setInitialBitrateEstimate(initBitrate)
             .build();
 
         ExoPlayer p = new ExoPlayer.Builder(this, renderersFactory)
@@ -7471,6 +7576,7 @@ public class MainActivity extends AppCompatActivity {
             "})()";
         
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
+            if (!isWebViewActiveForJs()) return;
             webView.evaluateJavascript(js, result -> {
                 if (result != null && result.contains("playing")) {
                     Toast.makeText(this, "播放", Toast.LENGTH_SHORT).show();
@@ -7503,6 +7609,10 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void updateSourceInfo() {
+        if (useWebMode && !relayPlaybackActive) {
+            updateWebChannelLabel();
+            return;
+        }
         if (!streamUrls.isEmpty() && currentUrlIndex < streamNames.size()) {
             int[] range = currentChannelRange();
             int lines = range[1] - range[0] + 1;
@@ -7595,8 +7705,14 @@ public class MainActivity extends AppCompatActivity {
             }
             if (config.has("webVideoQualityCap")) {
                 String cap = config.optString("webVideoQualityCap", "");
-                webVideoQualityCap = VARIANT_TIER.containsKey(cap) ? cap : "";
+                webVideoQualityCap = WebPlayOptimizer.VARIANT_TIER.containsKey(cap) ? cap : "";
                 prefs.edit().putString(KEY_WEB_VIDEO_QUALITY_CAP, webVideoQualityCap).apply();
+                final String jsCap = webVideoQualityCap;
+                runOnUiThread(() -> {
+                    if (isWebViewActiveForJs()) {
+                        webView.evaluateJavascript("window.__nlQualityCap='" + jsCap + "';", null);
+                    }
+                });
             }
             if (config.has("bannerVisible")) {
                 bannerVisible = config.optBoolean("bannerVisible", true);
@@ -7940,7 +8056,7 @@ public class MainActivity extends AppCompatActivity {
 
     /** 短暂离开切回前台：解封并恢复网页视频播放，随后探测重启卡顿检测 */
     private void resumeWebVideoAfterBackground() {
-        if (webView == null) return;
+        if (!isWebViewActiveForJs()) return;
         webView.evaluateJavascript(buildUnsealPlayJs(), null);
         // 2秒后探测：视频播起来会走onWebVideoPlaying（重启卡顿检测+恢复全屏CSS）
         handler.postDelayed(() -> {
@@ -7987,13 +8103,18 @@ public class MainActivity extends AppCompatActivity {
         //    切回前台onResume检测到webBackgroundBlanked自动重载续播
         if (useWebMode && webView != null) {
             final WebView wv = webView;
+            final boolean wasActive = isWebViewActiveForJs();
             try {
-                // 封印脚本尽力注入（防卸载提交前最后几百毫秒站点重试出声）
-                wv.evaluateJavascript(buildPauseSealJs(), null);
+                // 仅在 WebView 仍处于活跃网页播放状态时注入封印脚本，避免对已卸载/挂起的旧内核 WebView 执行 JS
+                if (wasActive) {
+                    wv.evaluateJavascript(buildPauseSealJs(), null);
+                }
                 wv.stopLoading();
                 webBackgroundBlanked = true;
-                LogUtil.i("NewsLive", "onPause: unload page (about:blank) to hard-stop audio");
-                wv.loadUrl("about:blank");
+                if (wasActive) {
+                    LogUtil.i("NewsLive", "onPause: unload page (about:blank) to hard-stop audio");
+                    wv.loadUrl("about:blank");
+                }
             } catch (Exception ignore) { }
             try {
                 wv.pauseTimers();
@@ -8386,7 +8507,7 @@ public class MainActivity extends AppCompatActivity {
                 "<div><label style='display:block;font-size:12px;margin-bottom:4px'>磁盘剩余</label><input type='text' value='" + relayFreeMb() + " MB' disabled></div>" +
                 "</div>" +
                 "<div class='buffer-inputs' style='margin-top:6px'>" +
-                "<div><label style='display:block;font-size:12px;margin-bottom:4px'>网页DRM频道清晰度上限（低配盒子选标清/流畅，硬解稳的电视选不限制）</label><select id='webVideoQualityCap' style='width:100%'>" + webVideoQualityCapOptions() + "</select></div>" +
+                "<div><label style='display:block;font-size:12px;margin-bottom:4px'>网页DRM频道清晰度上限（低配设备自动默认流畅 md，硬解稳的电视可选不限制）</label><select id='webVideoQualityCap' style='width:100%'>" + webVideoQualityCapOptions() + "</select></div>" +
                 "</div>" +
                 "<div class='tip'>缓冲越大越流畅，建议最小10000，最大60000以上。弱网(200~400KB/s)建议码率1000左右，起播缓冲8000~10000；码率会自动限制多码率频道的最高画质，网络差时自动降档。<br><b>先录后看</b>：切台后先录，录够「录多久后开始看」才开始播放，<b>并且从录制起点开始播</b>——画面永远落后直播这么多（屏幕左下角常驻「录播 · 落后直播 X」标志，追到直播边缘会变成「直播」）。录制期间按 OK 可随时从录制起点提前开看。<br><b>滚动录制</b>：像行车记录仪一样一直录，录满自动覆盖最旧的。占用按 <b>源码率 × 时长</b> 计算：60KB/s 约 211MB/小时，171KB/s（CCTV1）约 601MB/小时。空间不足会自动缩短并在遮罩上提示。</div>" +
                 "<label><input type='checkbox' id='recordManual' " + (recordManual ? "checked" : "") + "> 手动控制录制（勾选后切台不自动录，由底部控制条「录制」按钮开始）</label>" +

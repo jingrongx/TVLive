@@ -69,16 +69,21 @@ Android TV / 手机直播应用 + Windows 桌面源筛选工具。App 聚合央�
 
 ### 远程下发（Gitee Release 直链，无下载限制）
 - App 内置远程配置机制：配置页填「远程配置 URL」+ 勾选「启动时自动更新」→ 每次启动自动拉取最新优选结果
-- 默认地址（Gitee Release 附件直链，**无 raw 下载限制**，已实测匿名 200）：
-  `https://gitee.com/xujingrong/tv-live-config/releases/download/live/tv_live_config.json`
+- 默认地址（Gitee Release 附件直链，**无 raw 下载限制**）：
+  `https://gitee.com/xujingrong/tv-live/releases/download/live/tv_live_config.json`
 - 固定 tag `live` 方案：桌面工具每次发布 = 删除旧 release → 同 tag 重建 → 上传新附件，**URL 永不变，无版本号匹配问题**
-- 旧版 gitee raw 地址（`.../raw/master/tv-live-source.json`）已内置迁移逻辑，升级 App 后自动切到新地址
+- 旧版 gitee 地址（`tv-live-config` 的 raw 与 release 地址）已内置迁移逻辑，升级 App 后自动切到新仓库 `xujingrong/tv-live`
 - 也支持局域网下发：任意静态 HTTP 服务指向该文件，App 远程 URL 填 `http://<PC_IP>:<端口>/tv_live_config.json`（App 已允许明文 HTTP）
 
-### 应用自更新
-- 每次启动 1 分钟后自动检查 GitHub Releases：发现新版本弹窗提示，确认后后台下载，完成后提示安装（需在系统里允许"安装未知来源应用"）
-- 下载线路按地区自动排序：国内优先代理镜像（ghfast.top / mirror.ghproxy.com / github.moeyy.xyz），逐线路超时回退，GitHub 直连兜底；区域检测结果缓存 1 小时
-- 配置页「🔄 检查应用更新」按钮可手动触发；HTTP 接口 `/check_update?force=1` 强制重下最新包（同版本重装可用于修复）
+### 应用自更新（自动下载 + 弹窗安装，Gitee/GitHub 双通道）
+- 每次启动 1 分钟后（之后每 6 小时）自动静默检查更新：发现新版本后**自动在后台下载安装包**，下载完成后弹出安装提示窗，可选择「**立即安装**」或「**稍后手动安装**」（稍后也可在配置页点击「立即安装」）。
+- 下载线路按地区自动排序：国内优先 **Gitee Releases 直链**（`xujingrong/tv-live`，自动跳过配置用 `live` tag），失败后自动回退 GitHub 代理镜像（`ghfast.top` / `mirror.ghproxy.com` / `github.moeyy.xyz`）与 GitHub 直连兜底。
+- 配置页「🔄 检查更新」按钮可手动触发；HTTP 接口 `/check_update?force=1` 强制重下最新包（同版本重装可用于修复）。
+
+### 弱网与低性能设备优化（WebPlayOptimizer）
+- 低内存设备自动识别与网页源清晰度限档（`md < hd < ud < td` 正确排序，支持 `?BR=` 改写与 Master M3U8 裁剪）。
+- 带 CORS 头的冗余静态资源/广告/P2P SDK 拦截与超大播放器脚本（如 `live.worker.js`、`landscape/index.js`）本地持久化缓存（12 小时复用，后台静默更新）。
+- 旧版 WebView（如 Android 8.1 WebView 61）兼容补丁：主 HTML 头部注入 ES2019+ Polyfill（`Object.fromEntries` 等）、禁用 WebRTC、`WORKER_LOAD_FAILED` 超时延长、MSE `timestampOffset` 负 DTS 保护，以及针对 `Chrome_InProcRe` 渲染线程的生命周期与轮换崩溃防护。
 
 ## IPTV 源筛选工具（Windows 桌面版）
 
@@ -126,7 +131,7 @@ pyinstaller --onefile --noconsole --clean --name IPTVSourceTool --icon app.ico m
   "bannerFontSize": 13,
   "bannerHeight": 28,
   "manualLocation": "江西省抚州市临川区",
-  "remoteUrl": "https://gitee.com/xujingrong/tv-live-config/releases/download/live/tv_live_config.json",
+  "remoteUrl": "https://gitee.com/xujingrong/tv-live/releases/download/live/tv_live_config.json",
   "autoUpdate": true
 }
 ```
@@ -162,6 +167,8 @@ pyinstaller --onefile --noconsole --clean --name IPTVSourceTool --icon app.ico m
 ```
 app/src/main/java/com/newslive/app/
 ├── MainActivity.java      # 主界面、播放逻辑、无缝续播、缓存调度、配置管理、HTTP 配置面板
+├── WebPlayOptimizer.java  # 网页源弱网与低配设备优化器（限档/拦截/脚本缓存/旧内核Polyfill）
+├── AppUpdater.java        # 应用自更新（Gitee/GitHub 双通道检测与下载、安装拉起）
 ├── HlsRelay.java          # 直播 HLS 本地中继内核（分片落盘/滚动淘汰/序号回退防御/断源检测）
 ├── RelayServer.java       # 127.0.0.1 本地 HTTP 服务（把落盘分片喂给播放器，每连接独立线程）
 ├── ScreenRecorder.java    # 录屏（DRM/加密流录制兜底）
@@ -220,3 +227,4 @@ version.properties                  # 版本号配置（CI 自动递增）
 ## 仓库
 
 - **GitHub**: https://github.com/jingrongx/TVLive
+- **Gitee**: https://gitee.com/xujingrong/tv-live （电视直播，简单看电视 — 配置文件与 Release APK 同步分发）
