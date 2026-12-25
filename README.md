@@ -70,14 +70,14 @@ Android TV / 手机直播应用 + Windows 桌面源筛选工具。App 聚合央�
 ### 远程下发（Gitee Release 直链，无下载限制）
 - App 内置远程配置机制：配置页填「远程配置 URL」+ 勾选「启动时自动更新」→ 每次启动自动拉取最新优选结果
 - 默认地址（Gitee Release 附件直链，**无 raw 下载限制**）：
-  `https://gitee.com/xujingrong/tv-live/releases/download/live/tv_live_config.json`
+  `https://gitee.com/xujingrong/tv-live-app/releases/download/live/tv_live_config.json`
 - 固定 tag `live` 方案：桌面工具每次发布 = 删除旧 release → 同 tag 重建 → 上传新附件，**URL 永不变，无版本号匹配问题**
-- 旧版 gitee 地址（`tv-live-config` 的 raw 与 release 地址）已内置迁移逻辑，升级 App 后自动切到新仓库 `xujingrong/tv-live`
+- 旧版 gitee 地址（`tv-live-config`、`tv-live`）已内置迁移逻辑，升级 App 后自动切到新公开仓库 `xujingrong/tv-live-app`
 - 也支持局域网下发：任意静态 HTTP 服务指向该文件，App 远程 URL 填 `http://<PC_IP>:<端口>/tv_live_config.json`（App 已允许明文 HTTP）
 
 ### 应用自更新（自动下载 + 弹窗安装，Gitee/GitHub 双通道）
 - 每次启动 1 分钟后（之后每 6 小时）自动静默检查更新：发现新版本后**自动在后台下载安装包**，下载完成后弹出安装提示窗，可选择「**立即安装**」或「**稍后手动安装**」（稍后也可在配置页点击「立即安装」）。
-- 下载线路按地区自动排序：国内优先 **Gitee Releases 直链**（`xujingrong/tv-live`，自动跳过配置用 `live` tag），失败后自动回退 GitHub 代理镜像（`ghfast.top` / `mirror.ghproxy.com` / `github.moeyy.xyz`）与 GitHub 直连兜底。
+- 下载线路按地区自动排序：国内优先 **Gitee Releases 直链**（`xujingrong/tv-live-app`，自动跳过配置用 `live` tag），失败后自动回退 GitHub 代理镜像（`ghfast.top` / `mirror.ghproxy.com` / `github.moeyy.xyz`）与 GitHub 直连兜底。
 - 配置页「🔄 检查更新」按钮可手动触发；HTTP 接口 `/check_update?force=1` 强制重下最新包（同版本重装可用于修复）。
 
 ### 弱网与低性能设备优化（WebPlayOptimizer）
@@ -131,7 +131,7 @@ pyinstaller --onefile --noconsole --clean --name IPTVSourceTool --icon app.ico m
   "bannerFontSize": 13,
   "bannerHeight": 28,
   "manualLocation": "江西省抚州市临川区",
-  "remoteUrl": "https://gitee.com/xujingrong/tv-live/releases/download/live/tv_live_config.json",
+  "remoteUrl": "https://gitee.com/xujingrong/tv-live-app/releases/download/live/tv_live_config.json",
   "autoUpdate": true
 }
 ```
@@ -227,4 +227,4 @@ version.properties                  # 版本号配置（CI 自动递增）
 ## 仓库
 
 - **GitHub**: https://github.com/jingrongx/TVLive
-- **Gitee**: https://gitee.com/xujingrong/tv-live （电视直播，简单看电视 — 配置文件与 Release APK 同步分发）
+- **Gitee**: https://gitee.com/xujingrong/tv-live-app （电视直播，简单看电视 — 配置文件与 Release APK 同步分发）

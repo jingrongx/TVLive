@@ -33,7 +33,7 @@ public class AppUpdater {
     private static final String TAG = "AppUpdate";
     private static final String REPO = "jingrongx/TVLive";
     private static final String RELEASE_LATEST = "https://github.com/" + REPO + "/releases/latest";
-    private static final String GITEE_REPO = "xujingrong/tv-live";
+    private static final String GITEE_REPO = "xujingrong/tv-live-app";
     private static final String GITEE_RELEASES_API = "https://gitee.com/api/v5/repos/" + GITEE_REPO + "/releases?per_page=10";
     private static final String GITEE_RELEASE_LATEST = "https://gitee.com/" + GITEE_REPO + "/releases/latest";
 

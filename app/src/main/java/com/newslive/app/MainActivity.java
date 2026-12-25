@@ -110,10 +110,11 @@ public class MainActivity extends AppCompatActivity {
     private static final String KEY_BACKGROUND_PLAY = "background_play"; // 切后台/息屏时继续播放（默认关闭=自动暂停）
     private static final int HTTP_PORT = 8765;
     
-    private static final String DEFAULT_REMOTE_URL = "https://gitee.com/xujingrong/tv-live/releases/download/live/tv_live_config.json";
-    /** 旧版 gitee 仓库地址（raw 受限 / 仓库路径已从 tv-live-config 更名为 tv-live），loadSavedConfig 时自动迁移 */
+    private static final String DEFAULT_REMOTE_URL = "https://gitee.com/xujingrong/tv-live-app/releases/download/live/tv_live_config.json";
+    /** 旧版 gitee 仓库地址（raw 受限 / 旧仓库被风控无法公开），loadSavedConfig 时自动迁移至新公开仓库 tv-live-app */
     private static final String LEGACY_REMOTE_URL = "https://gitee.com/xujingrong/tv-live-config/raw/master/tv-live-source.json";
     private static final String LEGACY_RELEASE_REMOTE_URL = "https://gitee.com/xujingrong/tv-live-config/releases/download/live/tv_live_config.json";
+    private static final String LEGACY_TV_LIVE_URL = "https://gitee.com/xujingrong/tv-live/releases/download/live/tv_live_config.json";
     private static final String DEFAULT_WEB_SOURCE_URL = "https://m-live.cctvnews.cctv.com/live/landscape.html?liveRoomNumber=16265686808730585228";
     
     // [名称, URL, 启用标记] "1"=启用 "0"=停用，启动时加载到 webSiteNames/webSiteUrls/webSiteEnabled
@@ -1492,8 +1493,10 @@ public class MainActivity extends AppCompatActivity {
 
     private void loadSavedConfig() {
         remoteConfigUrl = prefs.getString(KEY_REMOTE_URL, DEFAULT_REMOTE_URL);
-        // 旧版 gitee raw 或已更名的 tv-live-config 地址，静默迁移到新仓库 tv-live 直链
-        if (LEGACY_REMOTE_URL.equals(remoteConfigUrl) || LEGACY_RELEASE_REMOTE_URL.equals(remoteConfigUrl)) {
+        // 旧版 gitee raw 或已失效的私有仓库地址，静默迁移到新公开仓库 tv-live-app 直链
+        if (LEGACY_REMOTE_URL.equals(remoteConfigUrl)
+                || LEGACY_RELEASE_REMOTE_URL.equals(remoteConfigUrl)
+                || LEGACY_TV_LIVE_URL.equals(remoteConfigUrl)) {
             remoteConfigUrl = DEFAULT_REMOTE_URL;
             prefs.edit().putString(KEY_REMOTE_URL, remoteConfigUrl).apply();
         }
