@@ -1,0 +1,9 @@
+# 频道源配置：一行一个频道，格式：频道名|源地址
+# - 频道名会成为 URL 路径和 systemd 服务名（tvrelay@频道名），建议用英文小写，如 cctv1
+# - 源地址填一个稳定的 m3u8 直播流（改动后执行 systemctl restart 'tvrelay@*' 生效）
+# - 带 # 开头的行是注释
+# 改完 channels.conf 后上传到 VPS 的 /etc/tvrelay/channels.conf 并执行：
+#   systemctl restart 'tvrelay@*'
+
+cctv1|https://你的上游源地址/cctv1.m3u8
+cctv13|https://你的上游源地址/cctv13.m3u8
